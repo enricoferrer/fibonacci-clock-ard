@@ -12,8 +12,9 @@
 // Fuso horario. Brasilia = "<-03>3". Manaus = "<-04>4". Acre = "<-05>5".
 const char* FUSO_HORARIO = "<-03>3";
 
-const bool INVERTER_CORES = true;         // MODO A = false, MODO B = true
+const bool INVERTER_CORES = false;        // MODO A = false, MODO B = true
 const bool TROCAR_VERMELHO_AZUL = false;  // true se vermelho e azul vierem trocados
+const bool TELA_DEITADA_DE_FABRICA = true; // true na versao USB-C (TPM408-2.8): corrige tela em pe e cortada
 const uint8_t ROTACAO_TELA = 1;           // 1 ou 3 (3 vira a imagem de ponta-cabeca)
 const bool MOSTRAR_HORA_DIGITAL = true;   // false esconde a hora em texto
 // ===========================================================
@@ -178,6 +179,12 @@ void setup() {
   SPI.begin(14, 12, 13, 15);  // SCK, MISO, MOSI, CS
   tft.begin(20000000);
   tft.setRotation(ROTACAO_TELA);
+  if (TELA_DEITADA_DE_FABRICA) {
+    // Nesta versao a tela ja e deitada de fabrica e usa cores na ordem RGB.
+    // Reescreve a orientacao: 0x40 = espelha colunas (rotacao 1), 0x80 = espelha linhas (rotacao 3)
+    uint8_t madctl = (ROTACAO_TELA == 3) ? 0x80 : 0x40;
+    tft.sendCommand(ILI9341_MADCTL, &madctl, 1);
+  }
   tft.invertDisplay(INVERTER_CORES);
 
   conectarWiFi();
