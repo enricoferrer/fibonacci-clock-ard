@@ -1,12 +1,18 @@
 // Relogio Fibonacci para a placa ESP32-2432S028 (tela de 2,8")
+// com recados enviados pelo Telegram.
 #include <SPI.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <time.h>
+#include <Preferences.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ILI9341.h>
+#include <XPT2046_Touchscreen.h>
+#include <UniversalTelegramBot.h>
 
-// Nome e senha do Wi-Fi ficam na aba config_wifi.h (fora do Git)
-#include "config_wifi.h"
+// Dados privados ficam fora do Git:
+#include "config_wifi.h"      // nome e senha do Wi-Fi
+#include "config_telegram.h"  // token do bot, seu chat ID e seu nome
 
 // ============ CONFIGURACAO: edite so esta parte ============
 // Fuso horario. Brasilia = "<-03>3". Manaus = "<-04>4". Acre = "<-05>5".
@@ -17,6 +23,20 @@ const bool TROCAR_VERMELHO_AZUL = false;  // true se vermelho e azul vierem troc
 const bool TELA_DEITADA_DE_FABRICA = true; // true na versao USB-C (TPM408-2.8): corrige tela em pe e cortada
 const uint8_t ROTACAO_TELA = 1;           // 1 ou 3 (3 vira a imagem de ponta-cabeca)
 const bool MOSTRAR_HORA_DIGITAL = true;   // false esconde a hora em texto
+
+// Calibracao do toque: copie os valores que o teste_toque mostra
+const bool TOQUE_TROCAR_EIXOS = false;
+const int TOQUE_X_ESQ = 3831;   // valor bruto na borda esquerda
+const int TOQUE_X_DIR = 159;    // valor bruto na borda direita
+const int TOQUE_Y_TOPO = 3767;  // valor bruto na borda de cima
+const int TOQUE_Y_BASE = 175;   // valor bruto na borda de baixo
+const int TOQUE_PRESSAO_MIN = 200;  // ignora toques mais leves que isso
+
+// Recados
+const unsigned long TEMPO_RECADO_MS = 15000;       // tempo do recado na tela
+const unsigned long INTERVALO_TELEGRAM_MS = 5000;  // de quanto em quanto tempo busca recados
+const int MAX_RECADOS = 5;                         // tamanho da fila
+const int TAMANHO_MAX_RECADO = 300;                // em bytes (letra com acento conta 2)
 // ===========================================================
 
 // Pinos da placa
@@ -160,6 +180,86 @@ void sincronizarHora() {
   Serial.println("Hora sincronizada");
 }
 
+// ---------- Toque, acentos e recados (abas separadas) ----------
+
+#include "texto_cp437.h"
+#include "toque.h"
+#include "recados.h"
+
+// Envelope no canto superior direito, por cima do quadrado de valor 5
+const int ENVELOPE_X = 274;
+const int ENVELOPE_Y = 30;
+const int ENVELOPE_L = 36;
+const int ENVELOPE_A = 26;
+// Area onde o toque abre o recado (maior que o envelope, o toque e impreciso)
+const int AREA_TOQUE_X_MIN = 230;
+const int AREA_TOQUE_Y_MAX = 90;
+
+enum Estado : uint8_t { RELOGIO, LENDO_RECADO };
+Estado estado = RELOGIO;
+unsigned long inicioLeitura = 0;
+unsigned long ultimoRelogio = 0;
+unsigned long ultimoTelegram = 0;
+unsigned long ultimoPisca = 0;
+bool piscaAceso = false;
+
+void acenderLed(bool aceso) {
+  // Rosa: vermelho + azul. O LED acende com nivel baixo.
+  digitalWrite(PINO_LED_VERMELHO, aceso ? LOW : HIGH);
+  digitalWrite(PINO_LED_AZUL, aceso ? LOW : HIGH);
+  digitalWrite(PINO_LED_VERDE, HIGH);
+}
+
+void desenharEnvelope(bool aceso) {
+  uint16_t cor = aceso ? ILI9341_RED : ILI9341_PINK;
+  int x = ENVELOPE_X, y = ENVELOPE_Y, l = ENVELOPE_L, a = ENVELOPE_A;
+  tft.fillRect(x, y, l, a, cor);
+  tft.drawRect(x, y, l, a, ILI9341_BLACK);
+  tft.drawLine(x, y, x + l / 2, y + a / 2, ILI9341_BLACK);  // aba do envelope
+  tft.drawLine(x + l - 1, y, x + l / 2, y + a / 2, ILI9341_BLACK);
+  if (quantidadeFila > 1) {
+    // Bolinha com a quantidade de recados
+    tft.fillCircle(x + l + 1, y, 8, ILI9341_BLACK);
+    tft.drawChar(x + l - 1, y - 3, '0' + quantidadeFila, ILI9341_WHITE, ILI9341_BLACK, 1);
+  }
+}
+
+void voltarAoRelogio() {
+  estado = RELOGIO;
+  tft.fillScreen(ILI9341_BLACK);
+  for (int i = 0; i < QUANTIDADE; i++) naTela[i] = 255;  // forca redesenhar tudo
+  ultimoMinuto = -1;
+  ultimoRelogio = 0;
+  ultimoPisca = 0;
+  if (quantidadeFila == 0) acenderLed(false);
+}
+
+void abrirRecado() {
+  estado = LENDO_RECADO;
+  inicioLeitura = millis();
+  acenderLed(false);
+
+  const uint16_t FUNDO = ILI9341_BLACK;
+  tft.fillScreen(FUNDO);
+  String titulo = paraCP437(String("Recado de ") + NOME_REMETENTE);
+  escreverQuebrado(titulo, 10, 8, 300, 2, true, ILI9341_PINK, FUNDO);
+  tft.drawFastHLine(10, 30, 300, ILI9341_PINK);
+
+  // Area do texto: de y = 40 ate y = 222. Se nao couber no tamanho 2, usa o 1.
+  String texto = paraCP437(fila[0]);
+  uint8_t tamanho = 2;
+  if (escreverQuebrado(texto, 10, 40, 300, 2, false, ILI9341_WHITE, FUNDO) > 182) tamanho = 1;
+  escreverQuebrado(texto, 10, 40, 300, tamanho, true, ILI9341_WHITE, FUNDO);
+
+  String rodape = paraCP437(quantidadeFila > 1 ? "Toque para o próximo recado" : "Toque para fechar");
+  escreverQuebrado(rodape, 10, 229, 300, 1, true, ILI9341_DARKGREY, FUNDO);
+}
+
+void fecharRecado() {
+  voltarAoRelogio();             // desenha o relogio antes, para a tela responder rapido
+  marcarPrimeiroComoLido();      // depois avisa no Telegram (leva ~1 s)
+}
+
 // ---------- Programa principal ----------
 
 void setup() {
@@ -169,9 +269,7 @@ void setup() {
   pinMode(PINO_LED_VERMELHO, OUTPUT);
   pinMode(PINO_LED_VERDE, OUTPUT);
   pinMode(PINO_LED_AZUL, OUTPUT);
-  digitalWrite(PINO_LED_VERMELHO, HIGH);
-  digitalWrite(PINO_LED_VERDE, HIGH);
-  digitalWrite(PINO_LED_AZUL, HIGH);
+  acenderLed(false);
 
   pinMode(PINO_LUZ_TELA, OUTPUT);
   digitalWrite(PINO_LUZ_TELA, HIGH);
@@ -186,17 +284,60 @@ void setup() {
     tft.sendCommand(ILI9341_MADCTL, &madctl, 1);
   }
   tft.invertDisplay(INVERTER_CORES);
+  tft.cp437(true);  // tabela de caracteres com acentos
+
+  iniciarToque();
+  iniciarRecados();
 
   conectarWiFi();
   sincronizarHora();
-  tft.fillScreen(ILI9341_BLACK);
+  voltarAoRelogio();
+
+  String aviso = "🕰️ Relógio ligado!";
+  if (quantidadeFila > 0) aviso += " Recados esperando: " + String(quantidadeFila);
+  responder(aviso);
 }
 
 void loop() {
-  struct tm agora;
-  if (getLocalTime(&agora, 100) && agora.tm_min != ultimoMinuto) {
-    ultimoMinuto = agora.tm_min;
-    atualizarRelogio(agora);
+  unsigned long agoraMs = millis();
+  int toqueX, toqueY;
+  bool tocou = toqueNovo(toqueX, toqueY);
+  if (tocou) Serial.printf("Toque em x=%d y=%d\n", toqueX, toqueY);
+
+  if (estado == LENDO_RECADO) {
+    if (tocou || agoraMs - inicioLeitura >= TEMPO_RECADO_MS) fecharRecado();
+    delay(20);
+    return;
   }
-  delay(1000);
+
+  // Estado RELOGIO
+  if (tocou && quantidadeFila > 0 && toqueX >= AREA_TOQUE_X_MIN && toqueY <= AREA_TOQUE_Y_MAX) {
+    abrirRecado();
+    return;
+  }
+
+  if (ultimoRelogio == 0 || agoraMs - ultimoRelogio >= 1000) {
+    ultimoRelogio = agoraMs;
+    struct tm agora;
+    if (getLocalTime(&agora, 10) && agora.tm_min != ultimoMinuto) {
+      ultimoMinuto = agora.tm_min;
+      atualizarRelogio(agora);  // pode apagar o envelope; ele volta no proximo pisca
+    }
+  }
+
+  if (quantidadeFila > 0 && agoraMs - ultimoPisca >= 500) {
+    ultimoPisca = agoraMs;
+    piscaAceso = !piscaAceso;
+    desenharEnvelope(piscaAceso);
+    acenderLed(piscaAceso);
+  }
+
+  if (WiFi.status() == WL_CONNECTED && agoraMs - ultimoTelegram >= INTERVALO_TELEGRAM_MS) {
+    if (verificarTelegram()) {
+      ultimoPisca = 0;  // mostra o envelope na hora
+    }
+    ultimoTelegram = millis();
+  }
+
+  delay(20);
 }

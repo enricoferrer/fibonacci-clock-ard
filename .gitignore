@@ -1,5 +1,8 @@
 # Senha do Wi-Fi: nunca vai para o Git
 relogio_fibonacci/config_wifi.h
 
+# Token do bot do Telegram: nunca vai para o Git
+relogio_fibonacci/config_telegram.h
+
 # Arquivos de compilacao
 build/
